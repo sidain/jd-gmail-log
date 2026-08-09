@@ -1,0 +1,39 @@
+# Ignore environment variable files
+.env
+secrets/
+
+# Ignore temporary files and directories
+temp/
+
+# Ignore scanner output (contains personal job search data)
+csv_output/
+archives/
+data/
+
+# Ignore Python cache files
+__pycache__/
+
+# Ignore virtual environment directories
+venv/
+.venv/
+
+# Ignore log files
+logs/
+*.log
+*.log.*
+*/*.log
+
+# Ignore compiled Python files
+*.pyc 
+*.pyo
+
+# data files
+data/*
+*.xlsx
+*.csv
+
+# Ignore windows specific files
+Thumbs.db
+
+# Ignore macOS specific files
+.DS_Store

@@ -1,14 +1,18 @@
 import os.path
 import base64
 import csv
+import glob
 import json
 import logging
 import random
 import re
 import requests
+import shutil
+
 import time
 from datetime import datetime
 from email.utils import parsedate_to_datetime
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -27,12 +31,14 @@ PROCESSED_LABEL = '_ _ JOB SEARCH/IC'
 
 SPREADSHEET_ID = '1EUFfZjv1Pb_3hueE15fJ7Eccze79gM4hOcK-0lQ0umk'
 # Extended to Column J for Gmail Link
-RANGE_NAME = 'Sheet1!A:J'      # Columns: Date, Title, Company, Email, URL, Status, Source, MessageID, Notes, Gmail Link
+RANGE_NAME = 'Applied!A:J'      # Columns: Date, Title, Company, Email, URL, Status, Source, MessageID, Notes, Gmail Link
 TOKEN_PATH = 'secrets/token.json'
 
 # --- Local CSV Backup Config ---
 LOG_DIR = 'logs'
-CSV_PATH = os.path.join(LOG_DIR, 'processed_applications.csv')
+ARCHIVE_DIR = os.path.join(LOG_DIR, 'archives')
+RUN_TIMESTAMP = datetime.now().strftime('%Y%m%d_%H%M%S')
+CSV_PATH = os.path.join(LOG_DIR, f'processed_applications_{RUN_TIMESTAMP}.csv')
 
 # --- Local LLM (Ollama) config ---
 OLLAMA_URL = 'http://localhost:11434/api/generate'
@@ -60,7 +66,7 @@ EXTRACTION_SCHEMA = {
 
 def setup_logging():
     os.makedirs(LOG_DIR, exist_ok=True)
-    log_path = os.path.join(LOG_DIR, f'jd_gmail_log_{datetime.now().strftime("%Y%m%d_%H%M%S")}.log')
+    log_path = os.path.join(LOG_DIR, f'jd_gmail_log_{RUN_TIMESTAMP}.log')
 
     logger = logging.getLogger('jd_gmail_log')
     logger.setLevel(logging.DEBUG)
@@ -80,6 +86,33 @@ def setup_logging():
     return logger
 
 
+def archive_old_files(logger):
+    """Moves all but the most recently modified CSV and log file directly under
+    LOG_DIR into LOG_DIR/archives, leaving this run's files (the newest of each
+    type) in place."""
+    os.makedirs(ARCHIVE_DIR, exist_ok=True)
+    patterns = {
+        'CSV': os.path.join(LOG_DIR, 'processed_applications_*.csv'),
+        'log': os.path.join(LOG_DIR, 'jd_gmail_log_*.log'),
+    }
+    for label, pattern in patterns.items():
+        files = [f for f in glob.glob(pattern) if os.path.isfile(f)]
+        if len(files) <= 1:
+            continue
+        files.sort(key=os.path.getmtime, reverse=True)
+        newest, older = files[0], files[1:]
+        moved = 0
+        for f in older:
+            dest = os.path.join(ARCHIVE_DIR, os.path.basename(f))
+            try:
+                shutil.move(f, dest)
+                moved += 1
+            except Exception as e:
+                logger.error(f"Failed to archive {label} file {f}: {e}")
+        if moved:
+            logger.info(f"Archived {moved} old {label} file(s) to {ARCHIVE_DIR}; kept most recent: {newest}")
+
+
 def append_to_csv(row_data, logger):
     """Appends a processed job record to a local CSV backup file."""
     os.makedirs(LOG_DIR, exist_ok=True)
@@ -88,7 +121,7 @@ def append_to_csv(row_data, logger):
     headers = ["Date", "Title", "Company", "Email", "URL", "Status", "Source", "MessageID", "Notes", "Gmail Link"]
     
     try:
-        with open(CSV_PATH, mode='w', newline='', encoding='utf-8') as f:
+        with open(CSV_PATH, mode='a', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
             if not file_exists:
                 writer.writerow(headers)
@@ -112,30 +145,35 @@ def build_gmail_link(msg_id):
     return f"https://mail.google.com/mail/u/0/#all/{msg_id}"
 
 
-def get_gmail_service():
+def get_valid_creds():
+    """Loads cached creds, refreshing or re-running the consent flow as needed.
+    Self-heals on invalid_grant by discarding the stale token and re-authenticating."""
     creds = None
     if os.path.exists(TOKEN_PATH):
         creds = Credentials.from_authorized_user_file(TOKEN_PATH, SCOPES)
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-        else:
+            try:
+                creds.refresh(Request())
+            except RefreshError as e:
+                logging.getLogger('jd_gmail_log').warning(
+                    f"Token refresh failed ({e}); discarding stale token and re-authenticating."
+                )
+                creds = None
+        if not creds or not creds.valid:
             flow = InstalledAppFlow.from_client_secrets_file('secrets/credentials.json', SCOPES)
             creds = flow.run_local_server(port=0)
         with open(TOKEN_PATH, 'w') as token:
             token.write(creds.to_json())
-    return build('gmail', 'v1', credentials=creds)
+    return creds
+
+
+def get_gmail_service():
+    return build('gmail', 'v1', credentials=get_valid_creds())
 
 
 def get_sheets_service():
-    creds = None
-    if os.path.exists(TOKEN_PATH):
-        creds = Credentials.from_authorized_user_file(TOKEN_PATH, SCOPES)
-    if creds and creds.expired and creds.refresh_token:
-        creds.refresh(Request())
-        with open(TOKEN_PATH, 'w') as token:
-            token.write(creds.to_json())
-    return build('sheets', 'v4', credentials=creds)
+    return build('sheets', 'v4', credentials=get_valid_creds())
 
 
 def extract_email_body(payload):
@@ -482,8 +520,8 @@ def main():
             if not current_row[7]:
                 current_row[7] = msg_id
 
-            cell_updates.append({'range': f'Sheet1!F{row_index}', 'values': [[forced_status]]})
-            cell_updates.append({'range': f'Sheet1!H{row_index}', 'values': [[msg_id]]})
+            cell_updates.append({'range': f'Applied!F{row_index}', 'values': [[forced_status]]})
+            cell_updates.append({'range': f'Applied!H{row_index}', 'values': [[msg_id]]})
             logger.info(f"Queued status update to {forced_status} for row {row_index} ({company} - {title})")
 
             # Stream update to local CSV backup
@@ -512,6 +550,8 @@ def main():
         logger.info(f"Marked {len(processed_ids)} message(s) as processed in a single batchModify call.")
 
     logger.info(f"Script finished execution successfully. Local CSV backup written to '{CSV_PATH}'.")
+
+    archive_old_files(logger)
 
 
 if __name__ == '__main__':
